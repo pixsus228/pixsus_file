@@ -1,0 +1,32 @@
+# Секретні ключі та токени
+credentials.py
+
+# Віртуальне середовище (не потрібно в Git)
+venv/
+.venv/
+
+# Налаштування PyCharm
+.idea/
+
+# Тимчасові файли Python
+__pycache__/
+*.py[cod]
+
+# Логи бота
+*.log
+
+
+
+# Приховуємо інструменти автоматизації
+ai_assistant.py
+sync_engine.py
+
+# Приховуємо секрети
+credentials.py
+.env
+
+# Приховуємо сміття IDE та кеш
+.idea/
+__pycache__/
+venv/
+*.pyc
