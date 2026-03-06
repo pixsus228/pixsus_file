@@ -1,6 +1,6 @@
 import os
 
-# Моя функція для перетворення даних юзера в читабельний текст
+# перероблюю дані юзера в текст
 def dialog_user_info_to_str(user_data) -> str:
     mapper = {
         'language_from': 'Мова оригіналу',
@@ -9,7 +9,7 @@ def dialog_user_info_to_str(user_data) -> str:
     }
     return '\n'.join(f"{mapper.get(key, key)}: {value}" for key, value in user_data.items())
 
-# Універсальний завантажувач ресурсів з LOSTVAYNE-LOQ
+# тягну тексти з папок
 def _load_res(folder: str, name: str) -> str:
     path = f"resources/{folder}/{name}.txt"
     if os.path.exists(path):
