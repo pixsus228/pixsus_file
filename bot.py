@@ -18,6 +18,8 @@ chat_gpt = ChatGptService(ChatGPT_TOKEN)
 
 # тут лежать дані користувачів
 user_data = {}
+# словник для збереження ID фотографій
+photo_ids = {}
 
 
 def get_user_config(user_id):
@@ -116,7 +118,34 @@ async def set_persona(callback: types.CallbackQuery):
     config = get_user_config(callback.from_user.id)
     config['persona'] = persona
     config['mode'] = 'talk'
-    await callback.message.edit_text(text=f"Герой вибраний. Можна писати.")
+
+    # видалив меню вибору
+    await callback.message.delete()
+
+    # завантажив опис та шлях до картинки
+    info_text = load_message(f"talk_{persona}")
+    photo_path = f"resources/images/{persona}.jpg"
+
+    # якщо тексту немає - пишу стандартно
+    if not info_text:
+        info_text = "Герой активований та чекає на ваші запитання."
+
+    # Перевіряю, чи є ID фотографії в кеші
+    if persona in photo_ids:
+        # шлю миттєво по ID
+        await callback.message.answer_photo(photo=photo_ids[persona], caption=f"{info_text}\n\n✅ Режим активовано. Можете писати повідомлення.")
+    else:
+        try:
+            # шлю файл і зберігаю його ID на майбутнє
+            msg = await callback.message.answer_photo(
+                photo=FSInputFile(photo_path),
+                caption=f"{info_text}\n\n✅ Режим активовано. Можете писати повідомлення."
+            )
+            photo_ids[persona] = msg.photo[-1].file_id
+        except Exception:
+            # якщо картинку не знайшов - шлю просто текст
+            await callback.message.answer(f"{info_text}\n\n✅ Режим активовано. Можете писати повідомлення.")
+
     await callback.answer()
 
 
