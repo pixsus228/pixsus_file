@@ -1,28 +1,47 @@
-from openai import OpenAI
 import httpx
-from credentials import PROXY_URL # імпорт проксі з секретів
+import logging
+from openai import AsyncOpenAI
+from credentials import PROXY_URL
+
+# налаштував логер для ШІ
+logger = logging.getLogger(__name__)
+
 
 class ChatGptService:
     def __init__(self, token):
-        # підключаю проксі щоб не було багів
-        self.client = OpenAI(
-            api_key=token,
-            http_client=httpx.Client(proxy=PROXY_URL)
-        )
+        # підключив клієнт через проксі
+        self.client = AsyncOpenAI(api_key=token, http_client=httpx.AsyncClient(proxy=PROXY_URL))
+        # записав історію діалогів у пам'ять
+        self.history = {}
 
-    async def send_question(self, prompt_text: str, message_text: str, model="gpt-3.5-turbo") -> str:
-        # вибираю модель і відправляю питання
-        target_model = model if model in ["gpt-3.5-turbo", "gpt-4o-mini"] else "gpt-3.5-turbo"
+    async def send_question(self, prompt_text: str, message_text: str, user_id=None) -> str:
+        # ініціалізував юзера в пам'яті
+        if user_id not in self.history:
+            self.history[user_id] = []
+
+        # збираю контекст (системний промпт + 10 останніх реплік)
+        messages = [{"role": "system", "content": prompt_text}]
+        messages.extend(self.history[user_id][-10:])
+        messages.append({"role": "user", "content": message_text})
 
         try:
-            completion = self.client.chat.completions.create(
-                model=target_model,
-                messages=[
-                    {"role": "system", "content": prompt_text},
-                    {"role": "user", "content": message_text}
-                ],
-                max_tokens=2000
+            # відправив запит нейронці
+            completion = await self.client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=messages,
+                max_completion_tokens=800
             )
-            return completion.choices[0].message.content
+            answer = completion.choices[0].message.content
+
+            # записав відповідь для контексту
+            self.history[user_id].append({"role": "user", "content": message_text})
+            self.history[user_id].append({"role": "assistant", "content": answer})
+            return answer
         except Exception as e:
-            return f"Помилка: {str(e)}"
+            logger.error(f"GPT Error: {e}")
+            return "Виникла помилка. Спробуйте пізніше."
+
+    # чищу пам'ять за запитом
+    def clear_history(self, user_id):
+        if user_id in self.history:
+            self.history[user_id] = []
