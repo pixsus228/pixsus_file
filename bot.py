@@ -1,182 +1,217 @@
 import asyncio
-import logging
 import os
 import time
-from logging.handlers import RotatingFileHandler
-from aiogram import Bot, Dispatcher, types, F
+import logging
+from aiogram import Bot, Dispatcher, types, F, BaseMiddleware
 from aiogram.filters import Command
-from aiogram.types import FSInputFile, InlineKeyboardButton, KeyboardButton, BotCommand
+from aiogram.types import FSInputFile, InlineKeyboardButton, KeyboardButton, ReplyKeyboardRemove
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
-
-from credentials import BOT_TOKEN, ChatGPT_TOKEN, ADMIN_ID
+from aiogram.client.session.aiohttp import AiohttpSession
 from gpt import ChatGptService
-from util import load_message, load_prompt
+from util import load_message, load_prompt, BASE_DIR
 
-# налаштував логи для відстеження помилок системи
-logger = logging.getLogger()
-logger.setLevel(logging.INFO)
-file_handler = RotatingFileHandler('.system_err.log', maxBytes=1024 * 1024, backupCount=2, encoding='utf-8')
-file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
-logger.addHandler(file_handler)
-logger.addHandler(logging.StreamHandler())
+# налаштував логування для відстеження стану системи
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+)
+logger = logging.getLogger(__name__)
 
-bot = Bot(token=BOT_TOKEN)
+
+# додав антиспам, щоб бот не ліг від частих запитів
+class AntiSpamMiddleware(BaseMiddleware):
+    def __init__(self, limit=1.0):
+        self.limit = limit
+        self.last_user_time = {}
+        super().__init__()
+
+    async def __call__(self, handler, event, data):
+        uid = event.from_user.id
+        now = time.time()
+        if uid in self.last_user_time and now - self.last_user_time[uid] < self.limit:
+            return
+        self.last_user_time[uid] = now
+        return await handler(event, data)
+
+
+# ініціалізація бота (без проксі за вашим наказом)
+bot = Bot(token=os.getenv("BOT_TOKEN"))
 dp = Dispatcher()
-gpt_service = ChatGptService(ChatGPT_TOKEN)
+dp.message.middleware(AntiSpamMiddleware())
+gpt_service = ChatGptService(os.getenv("ChatGPT_TOKEN"))
 
-user_data = {}
-last_request_time = {}
-
-
-# записав кнопки головного меню
-def get_main_keyboard():
-    builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text="Випадковий факт 🧠", callback_data="mode_random"))
-    builder.row(InlineKeyboardButton(text="Запитати ChatGPT 🤖", callback_data="mode_gpt"))
-    builder.row(InlineKeyboardButton(text="Спілкування 👤", callback_data="mode_talk"))
-    builder.row(InlineKeyboardButton(text="Квіз знань ❓", callback_data="mode_quiz"))
-    return builder.as_markup()
+user_data, user_scores = {}, {}
 
 
-# зробив вибір тем для квізу
-def get_quiz_topics_keyboard():
-    builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text="Історія 📜", callback_data="q_history"),
-                InlineKeyboardButton(text="Технології 💻", callback_data="q_tech"))
-    builder.row(InlineKeyboardButton(text="Культура 🎨", callback_data="q_culture"))
-    return builder.as_markup()
+# --- блок клавіатур ---
+
+def get_home_keyboard():
+    # створив кнопку повернення додому
+    return ReplyKeyboardBuilder().row(KeyboardButton(text="🏠 Головна")).as_markup(resize_keyboard=True)
 
 
-# додав список персонажів для спілкування
-def get_talk_reply_keyboard():
+def get_talk_keyboard():
+    # зібрав кнопки героїв для режиму діалогу
     builder = ReplyKeyboardBuilder()
     builder.row(KeyboardButton(text="Тарас Шевченко ✍️"), KeyboardButton(text="Степан Бандера 🛡️"))
     builder.row(KeyboardButton(text="Кузьма Скрябін 🎸"), KeyboardButton(text="Богдан Ступка 🎭"))
     builder.row(KeyboardButton(text="Леся Українка 🌿"), KeyboardButton(text="Валерій Залужний ⚔️"))
-    builder.row(KeyboardButton(text="🏠 Головна"), KeyboardButton(text="🛑 Стоп"))
+    builder.row(KeyboardButton(text="🏠 Головна"))
     return builder.as_markup(resize_keyboard=True)
 
 
-# базові кнопки навігації
-def get_default_reply_keyboard(is_admin=False):
-    builder = ReplyKeyboardBuilder()
-    builder.row(KeyboardButton(text="🏠 Головна"), KeyboardButton(text="🛑 Стоп"))
-    if is_admin: builder.row(KeyboardButton(text="⚙️ Адмінка"))
-    return builder.as_markup(resize_keyboard=True)
+def get_main_inline_keyboard():
+    # головне меню вибору функцій
+    builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(text="🧠 Випадковий факт", callback_data="get_random"),
+                InlineKeyboardButton(text="🤖 Запитати ChatGPT", callback_data="get_gpt"))
+    builder.row(InlineKeyboardButton(text="👤 Поговорити з героєм", callback_data="get_talk"),
+                InlineKeyboardButton(text="❓ Квіз", callback_data="get_quiz"))
+    return builder.as_markup()
 
 
-# імітую процес друку тексту
-async def keep_typing(chat_id):
+# --- основні обробники ---
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    # скинув бали та повернув у головне меню
+    uid = message.from_user.id
+    user_data[uid], user_scores[uid] = "main", 0
+    photo = FSInputFile(str(BASE_DIR / "resources" / "images" / "main.jpg"))
+    await message.answer_photo(photo=photo, caption="Система активна. /start", reply_markup=get_home_keyboard())
+    await message.answer("Оберіть розділ:", reply_markup=get_main_inline_keyboard())
+
+
+@dp.message(F.voice)
+async def handle_voice(message: types.Message):
+    # завантажив голосове, перевів у текст через whisper та відповів із захистом від помилок
+    file_id = message.voice.file_id
+    file_path = f"{file_id}.ogg"
     try:
-        for _ in range(7):
-            await bot.send_chat_action(chat_id, "typing")
-            await asyncio.sleep(4)
-    except:
-        pass
+        file = await bot.get_file(file_id)
+        await bot.download_file(file.file_path, file_path)
 
-
-# отримую відповідь від нейронки
-async def get_gpt_answer(prompt, user_text, uid):
-    try:
-        return await asyncio.wait_for(gpt_service.send_question(prompt, user_text, user_id=uid), timeout=25.0)
-    except asyncio.TimeoutError:
-        return "⚠️ Система перевантажена. Спробуйте пізніше."
+        text = await gpt_service.speech_to_text(file_path)
+        answer = await gpt_service.send_question(load_prompt("gpt"), text, message.from_user.id)
+        await message.answer(f"🎤 Ви сказали: {text}\n\n🤖 GPT: {answer}", reply_markup=get_home_keyboard())
     except Exception as e:
-        logger.error(f"GPT Error: {e}")
-        return "❌ Помилка модуля інтелекту."
+        logger.error(f"Помилка Voice: {e}")
+        await message.answer("⚠️ Сер, виникла помилка при обробці голосу. Спробуйте пізніше.")
+    finally:
+        if os.path.exists(file_path):
+            os.remove(file_path)
 
 
-# чищу запити від спаму
-def check_spam(uid):
-    now = time.time()
-    if uid in last_request_time and now - last_request_time[uid] < 0.8:
-        return True
-    last_request_time[uid] = now
-    return False
-
-
-# показую головний екран бота
-async def show_main_menu(message: types.Message):
-    text = load_message('main')
-    kb = get_main_keyboard()
+@dp.message(F.photo)
+async def handle_photo(message: types.Message):
+    # аналізую картинку через Vision API із захистом від помилок
+    photo = message.photo[-1]
+    file_path = f"{photo.file_id}.jpg"
     try:
-        await message.answer_photo(photo=FSInputFile("resources/images/main.jpg"), caption=text, reply_markup=kb)
-    except:
-        await message.answer(text, reply_markup=kb)
+        await message.answer("🔍 Аналізую зображення...")
+        file = await bot.get_file(photo.file_id)
+        await bot.download_file(file.file_path, file_path)
+
+        res = await gpt_service.analyze_image("Опиши, що на фото українською мовою.", file_path)
+        await message.answer(res, reply_markup=get_home_keyboard())
+    except Exception as e:
+        logger.error(f"Помилка Vision: {e}")
+        await message.answer("⚠️ Не вдалося розпізнати фото. Перевірте з'єднання.")
+    finally:
+        if os.path.exists(file_path):
+            os.remove(file_path)
 
 
-# --- ОБРОБНИКИ КОМАНД ТА КНОПОК ---
+@dp.callback_query(F.data.startswith("get_") | F.data.startswith("quiz_"))
+async def callbacks_handler(callback: types.CallbackQuery):
+    # обробка всіх інлайн-кнопок
+    uid, action = callback.from_user.id, callback.data.split("_")[1]
 
-@dp.callback_query(F.data == "mode_gpt")
-async def cb_gpt(callback: types.CallbackQuery):
-    if check_spam(callback.from_user.id): return
+    if action == "random":
+        photo = FSInputFile(str(BASE_DIR / "resources" / "images" / "random.jpg"))
+        ans = await gpt_service.send_question(load_prompt("random"), "fact", uid)
+        builder = InlineKeyboardBuilder()
+        builder.row(InlineKeyboardButton(text="Хочу ще факт", callback_data="get_random"),
+                    InlineKeyboardButton(text="Закінчити", callback_data="get_start"))
+        await callback.message.answer_photo(photo=photo, caption=ans, reply_markup=builder.as_markup())
+
+    elif action == "gpt":
+        user_data[uid] = "gpt"
+        photo = FSInputFile(str(BASE_DIR / "resources" / "images" / "gpt.jpg"))
+        await callback.message.answer_photo(photo=photo, caption=load_message("gpt"), reply_markup=get_home_keyboard())
+
+    elif action == "talk":
+        user_data[uid] = "talk_choice"
+        await callback.message.answer(load_message("talk"), reply_markup=get_talk_keyboard())
+
+    elif action == "quiz":
+        user_data[uid], user_scores[uid] = "quiz", 0
+        photo = FSInputFile(str(BASE_DIR / "resources" / "images" / "quiz.jpg"))
+        builder = InlineKeyboardBuilder()
+        builder.row(InlineKeyboardButton(text="Python 🐍", callback_data="quiz_python"),
+                    InlineKeyboardButton(text="Історія 🇺🇦", callback_data="quiz_history"))
+        await callback.message.answer_photo(photo=photo, caption=load_message("quiz"), reply_markup=builder.as_markup())
+
+    elif action in ["python", "history"]:
+        gpt_service.clear_history(uid)
+        ans = await gpt_service.send_question(load_prompt(f"quiz_{action}"), "start", uid)
+        builder = InlineKeyboardBuilder()
+        builder.row(InlineKeyboardButton(text="A", callback_data="quiz_ans_A"),
+                    InlineKeyboardButton(text="B", callback_data="quiz_ans_B"),
+                    InlineKeyboardButton(text="C", callback_data="quiz_ans_C"))
+        await callback.message.answer(ans, reply_markup=builder.as_markup())
+
+    elif action == "ans":
+        full_ans = await gpt_service.send_question(load_prompt("quiz"), callback.data.split("_")[2], uid)
+        is_correct = any(w in full_ans.split('.')[0].lower() for w in ["правильно", "вірно", "так", "чудово"])
+        if is_correct:
+            user_scores[uid] += 1
+
+        builder = InlineKeyboardBuilder()
+        builder.row(InlineKeyboardButton(text="Наступне питання", callback_data=f"get_{user_data[uid]}"),
+                    InlineKeyboardButton(text="Змінити тему", callback_data="get_quiz"))
+
+        res = f"{'✅' if is_correct else '❌'} {full_ans}\n\n🏆 Бали: {user_scores[uid]}"
+        await callback.message.answer(res, reply_markup=builder.as_markup())
+
+    elif action == "start":
+        await cmd_start(callback.message)
+
     await callback.answer()
-    user_data[callback.from_user.id] = {'mode': 'gpt'}
-
-    photo_path = "resources/images/gpt.jpg"
-    welcome_text = "🤖 Режим ChatGPT активовано. Напишіть ваше запитання."
-    if os.path.exists(photo_path):
-        await callback.message.answer_photo(photo=FSInputFile(photo_path), caption=welcome_text)
-    else:
-        await callback.message.answer(welcome_text)
 
 
 @dp.message()
 async def main_handler(message: types.Message):
-    uid = message.from_user.id
-    if check_spam(uid):
-        try:
-            await message.reply("⏳ Зачекайте секунду.")
-        except:
-            pass
+    # обробка звичайних текстових повідомлень та вибору героїв
+    uid, mode = message.from_user.id, user_data.get(message.from_user.id, "main")
+    if message.text == "🏠 Головна":
+        await cmd_start(message)
         return
 
-    text = message.text
-    if not text: return
+    persona_map = {"Тарас Шевченко ✍️": "shevchenko", "Степан Бандера 🛡️": "bandera",
+                   "Кузьма Скрябін 🎸": "kuzma", "Богдан Ступка 🎭": "stupka",
+                   "Леся Українка 🌿": "ukrainka", "Валерій Залужний ⚔️": "zaluzhnyi"}
 
-    if text == "🏠 Головна":
-        user_data[uid] = {'mode': 'default'}
-        await show_main_menu(message)
-        return
-    if text == "🛑 Стоп":
-        user_data[uid] = {'mode': 'default'}
-        gpt_service.clear_history(uid)
-        await message.answer("Діалог завершено.", reply_markup=get_default_reply_keyboard(uid == ADMIN_ID))
-        return
-
-    # перевірка активних режимів ШІ
-    config = user_data.get(uid, {'mode': 'default'})
-    if config['mode'] in ['talk', 'quiz', 'gpt']:
-        asyncio.create_task(keep_typing(message.chat.id))
-        if config['mode'] == 'talk':
-            prompt = load_prompt(f"talk_{config.get('persona', 'shevchenko')}")
-        elif config['mode'] == 'quiz':
-            prompt = load_prompt('quiz')
-        elif config['mode'] == 'gpt':
-            prompt = load_prompt('gpt')
-
-        answer = await get_gpt_answer(prompt, text, uid)
-        if answer: await message.answer(answer)
-    else:
-        if text == "/start":
-            await cmd_start(message)
-        else:
-            await message.answer("Оберіть режим у меню.")
-
-
-@dp.message(Command("start"))
-async def cmd_start(message: types.Message):
-    await bot.set_my_commands(
-        [BotCommand(command="start", description="Головна"), BotCommand(command="stop", description="Стоп")])
-    await show_main_menu(message)
-    await message.answer("Я до вашої допомоги.",
-                         reply_markup=get_default_reply_keyboard(message.from_user.id == ADMIN_ID))
+    if message.text in persona_map:
+        user_data[uid] = f"talk_{persona_map[message.text]}"
+        await message.answer("З'єдную...", reply_markup=ReplyKeyboardRemove())
+        await message.answer_photo(
+            photo=FSInputFile(str(BASE_DIR / "resources" / "images" / f"{persona_map[message.text]}.jpg")),
+            caption=load_message(f"talk_{persona_map[message.text]}"), reply_markup=get_talk_keyboard())
+    elif mode == "gpt" or mode.startswith("talk_"):
+        ans = await gpt_service.send_question(load_prompt(mode), message.text, uid)
+        await message.answer(ans, reply_markup=get_home_keyboard() if mode == "gpt" else get_talk_keyboard())
 
 
 async def main():
+    # запуск системи
+    logger.info("🚀 LOSTVAYNE-LOQ активовано")
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        logger.info("🤖 Систему зупинено")

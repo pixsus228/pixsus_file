@@ -1,7 +1,26 @@
+# Python bytecode & cache
 __pycache__/
 *.pyc
+
+# IDEs settings
 .idea/
+.vscode/
+
+# Environment and Credentials (Критично)
 .env
 credentials.py
+ai_assistant.py
+sync_engine.py
+
+# Virtual environment
+venv/
+.venv/
+env/
+
+# Logs and local databases
 .system_err.log
 history.db
+*.log
+
+# Backups
+backups/
